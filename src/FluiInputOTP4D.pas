@@ -19,6 +19,8 @@ uses
   Winapi.GDIPOBJ;
 
 const
+  WM_FLUI_MOTION_CONFIG = WM_USER + 751;
+
   FLUI_ZINC_900 = $001B1818; // #18181B
   FLUI_ZINC_500 = $007A7171; // #71717A
   FLUI_ZINC_400 = $00A1A1AA; // Zinc-400
@@ -62,6 +64,38 @@ type
   );
 
   TFluiOTPCompleteEvent = procedure(Sender: TObject; const ACode: string) of object;
+
+  TFluiOTPMotion = class(TPersistent)
+  private
+    FEnabled: Boolean;
+    FBorderBeamOnFocus: Boolean;
+    FBorderBeamColorStart: TColor;
+    FBorderBeamColorEnd: TColor;
+    FDigitPopAnimation: Boolean;
+    FShakeOnError: Boolean;
+    FSuccessPulse: Boolean;
+    FOnChange: TNotifyEvent;
+    procedure DoChanged;
+    procedure SetEnabled(const Value: Boolean);
+    procedure SetBorderBeamOnFocus(const Value: Boolean);
+    procedure SetBorderBeamColorStart(const Value: TColor);
+    procedure SetBorderBeamColorEnd(const Value: TColor);
+    procedure SetDigitPopAnimation(const Value: Boolean);
+    procedure SetShakeOnError(const Value: Boolean);
+    procedure SetSuccessPulse(const Value: Boolean);
+  public
+    constructor Create;
+    procedure Assign(Source: TPersistent); override;
+    property OnChange: TNotifyEvent read FOnChange write FOnChange;
+  published
+    property Enabled: Boolean read FEnabled write SetEnabled default True;
+    property BorderBeamOnFocus: Boolean read FBorderBeamOnFocus write SetBorderBeamOnFocus default False;
+    property BorderBeamColorStart: TColor read FBorderBeamColorStart write SetBorderBeamColorStart default FLUI_BLUE_600;
+    property BorderBeamColorEnd: TColor read FBorderBeamColorEnd write SetBorderBeamColorEnd default $00ED3A7C;
+    property DigitPopAnimation: Boolean read FDigitPopAnimation write SetDigitPopAnimation default True;
+    property ShakeOnError: Boolean read FShakeOnError write SetShakeOnError default True;
+    property SuccessPulse: Boolean read FSuccessPulse write SetSuccessPulse default True;
+  end;
 
   TFluiInputOTP = class(TCustomControl)
   private
@@ -107,6 +141,15 @@ type
     FShakeStartTick: Cardinal;
     FShakeOffsetX: Single;
 
+    FMotion: TFluiOTPMotion;
+    FMotionTimer: TTimer;
+    FBeamPhase: Single;
+    FPopStartTicks: array of Cardinal;
+    FPopScales: array of Single;
+    FSuccessPulseActive: Boolean;
+    FSuccessPulseStartTick: Cardinal;
+    FSuccessPulseAlpha: Single;
+
     FOnChange: TNotifyEvent;
     FOnComplete: TFluiOTPCompleteEvent;
 
@@ -140,6 +183,7 @@ type
     procedure SetWarningColor(const Value: TColor);
     procedure SetTextColor(const Value: TColor);
     procedure SetSeparatorColor(const Value: TColor);
+    procedure SetMotion(const Value: TFluiOTPMotion);
 
     function GetCode: string;
     procedure SetCode(const Value: string);
@@ -151,6 +195,15 @@ type
     function GetGDIPlusFontStyle(AStyle: TFontStyles): Integer;
     function CreateSelectiveRoundPath(const ARect: TGPRectF;
       ARadiusTL, ARadiusTR, ARadiusBR, ARadiusBL: Single): TGPGraphicsPath;
+    function BlendColor(AColor1, AColor2: TColor; AWeight: Single): TColor;
+    function SampleRoundRectPoint(const ARect: TGPRectF; ARadius, AFraction: Single): TGPPointF;
+    procedure PaintBorderBeam(AGraphics: TGPGraphics; const ARect: TGPRectF;
+      ARadius, APhase: Single; AColorStart, AColorEnd: TColor; AWidth: Single);
+    procedure MotionChanged(Sender: TObject);
+    procedure TriggerSlotPop(ASlotIndex: Integer);
+    procedure TriggerSuccessPulse;
+    procedure UpdateMotionTimer;
+    procedure MotionTimerTick(Sender: TObject);
 
     function AcceptChar(AChar: Char; out ANormalized: Char): Boolean;
     function GetSeparatorWidth: Single;
@@ -184,6 +237,7 @@ type
     procedure WMGetDlgCode(var Message: TWMGetDlgCode); message WM_GETDLGCODE;
     procedure WMSetCursor(var Message: TWMSetCursor); message WM_SETCURSOR;
     procedure WMEraseBkgnd(var Message: TWMEraseBkgnd); message WM_ERASEBKGND;
+    procedure WMFluiMotionConfig(var Message: TMessage); message WM_FLUI_MOTION_CONFIG;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -230,6 +284,7 @@ type
     property SeparatorColor: TColor read FSeparatorColor write SetSeparatorColor default FLUI_ZINC_400;
 
     property Code: string read GetCode write SetCode;
+    property Motion: TFluiOTPMotion read FMotion write SetMotion;
 
     property Align;
     property Anchors;
@@ -284,6 +339,109 @@ begin
     Result := AValue;
 end;
 
+{ TFluiOTPMotion }
+
+constructor TFluiOTPMotion.Create;
+begin
+  inherited Create;
+  FEnabled := True;
+  FBorderBeamOnFocus := False;
+  FBorderBeamColorStart := FLUI_BLUE_600;
+  FBorderBeamColorEnd := $00ED3A7C;
+  FDigitPopAnimation := True;
+  FShakeOnError := True;
+  FSuccessPulse := True;
+end;
+
+procedure TFluiOTPMotion.Assign(Source: TPersistent);
+var
+  LSrc: TFluiOTPMotion;
+begin
+  if Source is TFluiOTPMotion then
+  begin
+    LSrc := TFluiOTPMotion(Source);
+    FEnabled := LSrc.FEnabled;
+    FBorderBeamOnFocus := LSrc.FBorderBeamOnFocus;
+    FBorderBeamColorStart := LSrc.FBorderBeamColorStart;
+    FBorderBeamColorEnd := LSrc.FBorderBeamColorEnd;
+    FDigitPopAnimation := LSrc.FDigitPopAnimation;
+    FShakeOnError := LSrc.FShakeOnError;
+    FSuccessPulse := LSrc.FSuccessPulse;
+    DoChanged;
+  end
+  else
+    inherited Assign(Source);
+end;
+
+procedure TFluiOTPMotion.DoChanged;
+begin
+  if Assigned(FOnChange) then
+    FOnChange(Self);
+end;
+
+procedure TFluiOTPMotion.SetEnabled(const Value: Boolean);
+begin
+  if FEnabled <> Value then
+  begin
+    FEnabled := Value;
+    DoChanged;
+  end;
+end;
+
+procedure TFluiOTPMotion.SetBorderBeamOnFocus(const Value: Boolean);
+begin
+  if FBorderBeamOnFocus <> Value then
+  begin
+    FBorderBeamOnFocus := Value;
+    DoChanged;
+  end;
+end;
+
+procedure TFluiOTPMotion.SetBorderBeamColorStart(const Value: TColor);
+begin
+  if FBorderBeamColorStart <> Value then
+  begin
+    FBorderBeamColorStart := Value;
+    DoChanged;
+  end;
+end;
+
+procedure TFluiOTPMotion.SetBorderBeamColorEnd(const Value: TColor);
+begin
+  if FBorderBeamColorEnd <> Value then
+  begin
+    FBorderBeamColorEnd := Value;
+    DoChanged;
+  end;
+end;
+
+procedure TFluiOTPMotion.SetDigitPopAnimation(const Value: Boolean);
+begin
+  if FDigitPopAnimation <> Value then
+  begin
+    FDigitPopAnimation := Value;
+    DoChanged;
+  end;
+end;
+
+procedure TFluiOTPMotion.SetShakeOnError(const Value: Boolean);
+begin
+  if FShakeOnError <> Value then
+  begin
+    FShakeOnError := Value;
+    DoChanged;
+  end;
+end;
+
+procedure TFluiOTPMotion.SetSuccessPulse(const Value: Boolean);
+begin
+  if FSuccessPulse <> Value then
+  begin
+    FSuccessPulse := Value;
+    DoChanged;
+  end;
+end;
+
 { TFluiInputOTP }
 
 constructor TFluiInputOTP.Create(AOwner: TComponent);
@@ -333,8 +491,14 @@ begin
   FSeparatorColor := FLUI_ZINC_400;
 
   SetLength(FSlots, FLength);
+  SetLength(FPopStartTicks, FLength);
+  SetLength(FPopScales, FLength);
   for I := 0 to FLength - 1 do
+  begin
     FSlots[I] := #0;
+    FPopStartTicks[I] := 0;
+    FPopScales[I] := 1.0;
+  end;
   FActiveIndex := 0;
 
   FCaretTimer := nil;
@@ -342,6 +506,14 @@ begin
   FShakeTimer := nil;
   FShakeStartTick := 0;
   FShakeOffsetX := 0.0;
+
+  FMotion := TFluiOTPMotion.Create;
+  FMotion.OnChange := MotionChanged;
+  FMotionTimer := nil;
+  FBeamPhase := 0.0;
+  FSuccessPulseActive := False;
+  FSuccessPulseStartTick := 0;
+  FSuccessPulseAlpha := 0.0;
 
   Width := 340;
   Height := 66;
@@ -352,6 +524,8 @@ destructor TFluiInputOTP.Destroy;
 begin
   FreeAndNil(FCaretTimer);
   FreeAndNil(FShakeTimer);
+  FreeAndNil(FMotionTimer);
+  FreeAndNil(FMotion);
   inherited Destroy;
 end;
 
@@ -621,8 +795,14 @@ begin
     LOldLen := System.Length(FSlots);
     FLength := LClamped;
     SetLength(FSlots, FLength);
+    SetLength(FPopStartTicks, FLength);
+    SetLength(FPopScales, FLength);
     for I := LOldLen to FLength - 1 do
+    begin
       FSlots[I] := #0;
+      FPopStartTicks[I] := 0;
+      FPopScales[I] := 1.0;
+    end;
     FActiveIndex := ClampInt(FActiveIndex, 0, FLength - 1);
     ComputeLayout;
     Invalidate;
@@ -786,6 +966,17 @@ begin
   if FValidationState <> Value then
   begin
     FValidationState := Value;
+    if (not (csLoading in ComponentState)) and (not (csDesigning in ComponentState)) and
+       Assigned(FMotion) and FMotion.Enabled then
+    begin
+      if (Value = ovsError) and FMotion.ShakeOnError then
+      begin
+        TriggerErrorShake;
+        Exit;
+      end
+      else if (Value = ovsSuccess) and FMotion.SuccessPulse then
+        TriggerSuccessPulse;
+    end;
     Invalidate;
   end;
 end;
@@ -878,6 +1069,279 @@ begin
     FSeparatorColor := Value;
     Invalidate;
   end;
+end;
+
+procedure TFluiInputOTP.SetMotion(const Value: TFluiOTPMotion);
+begin
+  FMotion.Assign(Value);
+end;
+
+procedure TFluiInputOTP.MotionChanged(Sender: TObject);
+begin
+  if not FMotion.Enabled then
+  begin
+    FSuccessPulseActive := False;
+    FSuccessPulseAlpha := 0.0;
+  end;
+  UpdateMotionTimer;
+  Invalidate;
+end;
+
+function TFluiInputOTP.BlendColor(AColor1, AColor2: TColor; AWeight: Single): TColor;
+var
+  C1, C2: COLORREF;
+  LW: Single;
+  R, G, B: Byte;
+begin
+  LW := Max(0.0, Min(1.0, AWeight));
+  C1 := ColorToRGB(AColor1);
+  C2 := ColorToRGB(AColor2);
+  R := ClampByte(Round(GetRValue(C1) * (1.0 - LW) + GetRValue(C2) * LW));
+  G := ClampByte(Round(GetGValue(C1) * (1.0 - LW) + GetGValue(C2) * LW));
+  B := ClampByte(Round(GetBValue(C1) * (1.0 - LW) + GetBValue(C2) * LW));
+  Result := RGB(R, G, B);
+end;
+
+function TFluiInputOTP.SampleRoundRectPoint(const ARect: TGPRectF;
+  ARadius, AFraction: Single): TGPPointF;
+var
+  LR, LTopW, LSideH, LArcLen, LPerim, LDist, LAng: Single;
+begin
+  LR := Min(ARadius, Min(ARect.Width, ARect.Height) * 0.5);
+  if LR < 0.0 then
+    LR := 0.0;
+  LTopW := Max(0.0, ARect.Width - 2.0 * LR);
+  LSideH := Max(0.0, ARect.Height - 2.0 * LR);
+  LArcLen := 0.5 * Pi * LR;
+  LPerim := 2.0 * (LTopW + LSideH) + 4.0 * LArcLen;
+  if LPerim <= 0.001 then
+  begin
+    Result := MakePoint(ARect.X, ARect.Y);
+    Exit;
+  end;
+
+  LDist := Frac(AFraction);
+  if LDist < 0.0 then
+    LDist := LDist + 1.0;
+  LDist := LDist * LPerim;
+
+  if LDist <= LTopW then
+    Exit(MakePoint(ARect.X + LR + LDist, ARect.Y));
+  LDist := LDist - LTopW;
+
+  if LDist <= LArcLen then
+  begin
+    LAng := -0.5 * Pi + (LDist / Max(0.001, LArcLen)) * (0.5 * Pi);
+    Exit(MakePoint(ARect.X + ARect.Width - LR + Cos(LAng) * LR, ARect.Y + LR + Sin(LAng) * LR));
+  end;
+  LDist := LDist - LArcLen;
+
+  if LDist <= LSideH then
+    Exit(MakePoint(ARect.X + ARect.Width, ARect.Y + LR + LDist));
+  LDist := LDist - LSideH;
+
+  if LDist <= LArcLen then
+  begin
+    LAng := (LDist / Max(0.001, LArcLen)) * (0.5 * Pi);
+    Exit(MakePoint(ARect.X + ARect.Width - LR + Cos(LAng) * LR, ARect.Y + ARect.Height - LR + Sin(LAng) * LR));
+  end;
+  LDist := LDist - LArcLen;
+
+  if LDist <= LTopW then
+    Exit(MakePoint(ARect.X + ARect.Width - LR - LDist, ARect.Y + ARect.Height));
+  LDist := LDist - LTopW;
+
+  if LDist <= LArcLen then
+  begin
+    LAng := 0.5 * Pi + (LDist / Max(0.001, LArcLen)) * (0.5 * Pi);
+    Exit(MakePoint(ARect.X + LR + Cos(LAng) * LR, ARect.Y + ARect.Height - LR + Sin(LAng) * LR));
+  end;
+  LDist := LDist - LArcLen;
+
+  if LDist <= LSideH then
+    Exit(MakePoint(ARect.X, ARect.Y + ARect.Height - LR - LDist));
+  LDist := LDist - LSideH;
+
+  LAng := Pi + (LDist / Max(0.001, LArcLen)) * (0.5 * Pi);
+  Result := MakePoint(ARect.X + LR + Cos(LAng) * LR, ARect.Y + LR + Sin(LAng) * LR);
+end;
+
+procedure TFluiInputOTP.PaintBorderBeam(AGraphics: TGPGraphics;
+  const ARect: TGPRectF; ARadius, APhase: Single;
+  AColorStart, AColorEnd: TColor; AWidth: Single);
+const
+  STEPS = 22;
+  ARC_FRAC = 0.30;
+var
+  I: Integer;
+  LT1, LT2, LMix, LAlphaF: Single;
+  LP1, LP2: TGPPointF;
+  LCol: TColor;
+  LPen: TGPPen;
+  LAlpha: Byte;
+begin
+  if (ARect.Width <= 4.0) or (ARect.Height <= 4.0) then
+    Exit;
+
+  for I := 0 to STEPS - 1 do
+  begin
+    LT1 := APhase - ARC_FRAC + (I / STEPS) * ARC_FRAC;
+    LT2 := APhase - ARC_FRAC + ((I + 1) / STEPS) * ARC_FRAC;
+    LMix := (I + 0.5) / STEPS;
+    LAlphaF := Sin(LMix * Pi);
+    LAlpha := ClampByte(Round(LAlphaF * 240.0));
+    if LAlpha < 8 then
+      Continue;
+
+    LCol := BlendColor(AColorStart, AColorEnd, LMix);
+    LP1 := SampleRoundRectPoint(ARect, ARadius, LT1);
+    LP2 := SampleRoundRectPoint(ARect, ARadius, LT2);
+
+    LPen := TGPPen.Create(ColorToGDIP(LCol, LAlpha), AWidth);
+    try
+      LPen.SetStartCap(LineCapRound);
+      LPen.SetEndCap(LineCapRound);
+      AGraphics.DrawLine(LPen, LP1, LP2);
+    finally
+      LPen.Free;
+    end;
+  end;
+end;
+
+procedure TFluiInputOTP.TriggerSlotPop(ASlotIndex: Integer);
+begin
+  if (csDesigning in ComponentState) or (not Assigned(FMotion)) or
+     (not FMotion.Enabled) or (not FMotion.DigitPopAnimation) then
+    Exit;
+  if (ASlotIndex >= 0) and (ASlotIndex < System.Length(FPopStartTicks)) then
+  begin
+    FPopStartTicks[ASlotIndex] := GetTickCount;
+    FPopScales[ASlotIndex] := 1.0;
+    UpdateMotionTimer;
+  end;
+end;
+
+procedure TFluiInputOTP.TriggerSuccessPulse;
+begin
+  if (csDesigning in ComponentState) or (not Assigned(FMotion)) or
+     (not FMotion.Enabled) or (not FMotion.SuccessPulse) then
+    Exit;
+  FSuccessPulseActive := True;
+  FSuccessPulseStartTick := GetTickCount;
+  FSuccessPulseAlpha := 0.0;
+  UpdateMotionTimer;
+end;
+
+procedure TFluiInputOTP.UpdateMotionTimer;
+var
+  I: Integer;
+  LHasPop, LNeedsBeam, LNeedsTimer: Boolean;
+begin
+  if csDesigning in ComponentState then
+  begin
+    if Assigned(FMotionTimer) then
+      FMotionTimer.Enabled := False;
+    Exit;
+  end;
+
+  LHasPop := False;
+  for I := 0 to System.Length(FPopStartTicks) - 1 do
+    if FPopStartTicks[I] <> 0 then
+    begin
+      LHasPop := True;
+      Break;
+    end;
+
+  LNeedsBeam := Assigned(FMotion) and FMotion.Enabled and FMotion.BorderBeamOnFocus and
+    Focused and Enabled and Visible and HandleAllocated;
+  LNeedsTimer := Assigned(FMotion) and FMotion.Enabled and
+    (LNeedsBeam or LHasPop or FSuccessPulseActive);
+
+  if LNeedsTimer then
+  begin
+    if FMotionTimer = nil then
+    begin
+      FMotionTimer := TTimer.Create(nil);
+      FMotionTimer.Interval := 16;
+      FMotionTimer.OnTimer := MotionTimerTick;
+    end;
+    if not FMotionTimer.Enabled then
+      FMotionTimer.Enabled := True;
+  end
+  else if Assigned(FMotionTimer) and FMotionTimer.Enabled then
+    FMotionTimer.Enabled := False;
+end;
+
+procedure TFluiInputOTP.MotionTimerTick(Sender: TObject);
+const
+  POP_DURATION_MS = 200.0;
+  PULSE_DURATION_MS = 560.0;
+var
+  LNow: Cardinal;
+  I: Integer;
+  LElapsed, LT: Single;
+  LNeedsPaint: Boolean;
+begin
+  if (csDesigning in ComponentState) or (not Assigned(FMotion)) or (not FMotion.Enabled) then
+  begin
+    if Assigned(FMotionTimer) then
+      FMotionTimer.Enabled := False;
+    Exit;
+  end;
+
+  LNow := GetTickCount;
+  LNeedsPaint := False;
+
+  // Digit spring pop animation
+  for I := 0 to System.Length(FPopStartTicks) - 1 do
+  begin
+    if FPopStartTicks[I] <> 0 then
+    begin
+      LElapsed := LNow - FPopStartTicks[I];
+      if LElapsed >= POP_DURATION_MS then
+      begin
+        FPopStartTicks[I] := 0;
+        FPopScales[I] := 1.0;
+      end
+      else
+      begin
+        LT := LElapsed / POP_DURATION_MS;
+        FPopScales[I] := 1.0 + 0.32 * Sin(LT * Pi) * Exp(-1.8 * LT);
+      end;
+      LNeedsPaint := True;
+    end;
+  end;
+
+  // Success glow pulse animation
+  if FSuccessPulseActive then
+  begin
+    LElapsed := LNow - FSuccessPulseStartTick;
+    if LElapsed >= PULSE_DURATION_MS then
+    begin
+      FSuccessPulseActive := False;
+      FSuccessPulseAlpha := 0.0;
+    end
+    else
+    begin
+      LT := LElapsed / PULSE_DURATION_MS;
+      FSuccessPulseAlpha := Sin(LT * Pi);
+    end;
+    LNeedsPaint := True;
+  end;
+
+  // BorderBeam phase
+  if FMotion.BorderBeamOnFocus and Focused and Enabled then
+  begin
+    FBeamPhase := FBeamPhase + 0.011;
+    if FBeamPhase >= 1.0 then
+      FBeamPhase := FBeamPhase - 1.0;
+    LNeedsPaint := True;
+  end;
+
+  if LNeedsPaint then
+    Invalidate;
+
+  UpdateMotionTimer;
 end;
 
 function TFluiInputOTP.GetCode: string;
@@ -1025,6 +1489,7 @@ begin
     if FSlots[LWriteIdx] <> LFiltered[I] then
     begin
       FSlots[LWriteIdx] := LFiltered[I];
+      TriggerSlotPop(LWriteIdx);
       LChanged := True;
     end;
     Inc(LWriteIdx);
@@ -1045,7 +1510,7 @@ end;
 procedure TFluiInputOTP.TriggerErrorShake;
 begin
   FValidationState := ovsError;
-  if csDesigning in ComponentState then
+  if (csDesigning in ComponentState) or (Assigned(FMotion) and (not FMotion.Enabled)) then
   begin
     Invalidate;
     Exit;
@@ -1276,39 +1741,50 @@ begin
 
   if LCh <> #0 then
   begin
-    if FMasked then
+    if Assigned(FMotion) and FMotion.Enabled and FMotion.DigitPopAnimation and
+       (AIndex >= 0) and (AIndex < System.Length(FPopScales)) and (FPopScales[AIndex] > 1.005) then
     begin
-      LDotDiam := Max(8.0, Min(ARect.Width, ARect.Height) * 0.24);
-      LDotBrush := TGPSolidBrush.Create(ColorToGDIP(FTextColor, LAlpha));
-      try
-        AGraphics.FillEllipse(
-          LDotBrush,
-          ARect.X + (ARect.Width - LDotDiam) * 0.5,
-          ARect.Y + (ARect.Height - LDotDiam) * 0.5,
-          LDotDiam,
-          LDotDiam
-        );
-      finally
-        LDotBrush.Free;
-      end;
-    end
-    else
-    begin
-      LTextStr := LCh;
-      LTextBrush := TGPSolidBrush.Create(ColorToGDIP(FTextColor, LAlpha));
-      try
-        LFormat := TGPStringFormat.Create;
+      AGraphics.TranslateTransform(ARect.X + ARect.Width * 0.5, ARect.Y + ARect.Height * 0.5);
+      AGraphics.ScaleTransform(FPopScales[AIndex], FPopScales[AIndex]);
+      AGraphics.TranslateTransform(-(ARect.X + ARect.Width * 0.5), -(ARect.Y + ARect.Height * 0.5));
+    end;
+    try
+      if FMasked then
+      begin
+        LDotDiam := Max(8.0, Min(ARect.Width, ARect.Height) * 0.24);
+        LDotBrush := TGPSolidBrush.Create(ColorToGDIP(FTextColor, LAlpha));
         try
-          LFormat.SetAlignment(StringAlignmentCenter);
-          LFormat.SetLineAlignment(StringAlignmentCenter);
-          LFormat.SetFormatFlags(StringFormatFlagsNoWrap);
-          AGraphics.DrawString(LTextStr, -1, AFont, ARect, LFormat, LTextBrush);
+          AGraphics.FillEllipse(
+            LDotBrush,
+            ARect.X + (ARect.Width - LDotDiam) * 0.5,
+            ARect.Y + (ARect.Height - LDotDiam) * 0.5,
+            LDotDiam,
+            LDotDiam
+          );
         finally
-          LFormat.Free;
+          LDotBrush.Free;
         end;
-      finally
-        LTextBrush.Free;
+      end
+      else
+      begin
+        LTextStr := LCh;
+        LTextBrush := TGPSolidBrush.Create(ColorToGDIP(FTextColor, LAlpha));
+        try
+          LFormat := TGPStringFormat.Create;
+          try
+            LFormat.SetAlignment(StringAlignmentCenter);
+            LFormat.SetLineAlignment(StringAlignmentCenter);
+            LFormat.SetFormatFlags(StringFormatFlagsNoWrap);
+            AGraphics.DrawString(LTextStr, -1, AFont, ARect, LFormat, LTextBrush);
+          finally
+            LFormat.Free;
+          end;
+        finally
+          LTextBrush.Free;
+        end;
       end;
+    finally
+      AGraphics.ResetTransform;
     end;
   end
   else if AIsFocusedSlot and FCaretVisible and Enabled and (not FReadOnly) then
@@ -1615,6 +2091,54 @@ begin
           end;
         end;
 
+        // 3b. Success pulse green glow halo when ValidationState transitions to ovsSuccess
+        if FSuccessPulseActive and Assigned(FMotion) and FMotion.Enabled and FMotion.SuccessPulse and
+           (FSuccessPulseAlpha > 0.02) then
+        begin
+          for I := 0 to FLength - 1 do
+          begin
+            LRect := FSlotRects[I];
+            GetSlotRadii(I, RTL, RTR, RBR, RBL);
+            LRingRect := MakeRect(LRect.X - 2.5, LRect.Y - 2.5, LRect.Width + 5.0, LRect.Height + 5.0);
+            LRingPath := CreateSelectiveRoundPath(LRingRect, RTL + 2.5, RTR + 2.5, RBR + 2.5, RBL + 2.5);
+            try
+              LRingPen := TGPPen.Create(
+                ColorToGDIP(FSuccessColor, ClampByte(Round(135.0 * FSuccessPulseAlpha * LOpacity))),
+                3.5
+              );
+              try
+                LGraphics.DrawPath(LRingPen, LRingPath);
+              finally
+                LRingPen.Free;
+              end;
+            finally
+              LRingPath.Free;
+            end;
+          end;
+        end;
+
+        // 3c. Animated BorderBeam around the focused OTP slot
+        if Assigned(FMotion) and FMotion.Enabled and FMotion.BorderBeamOnFocus and
+           Focused and Enabled and (FActiveIndex >= 0) and (FActiveIndex < FLength) then
+        begin
+          LRect := FSlotRects[FActiveIndex];
+          if FStyle = osPill then
+            LPillR := Min(LRect.Width, LRect.Height) * 0.5
+          else if FStyle = osUnderline then
+            LPillR := 3.0
+          else
+            LPillR := FRounding;
+          PaintBorderBeam(
+            LGraphics,
+            LRect,
+            LPillR,
+            FBeamPhase,
+            FMotion.BorderBeamColorStart,
+            FMotion.BorderBeamColorEnd,
+            2.2
+          );
+        end;
+
         // 4. Draw Characters, Masked Dots, Placeholders, or Active Blinking Caret
         for I := 0 to FLength - 1 do
           DrawSlotContent(LGraphics, I, FSlotRects[I], LFont, Focused and Enabled and (I = FActiveIndex), LOpacity);
@@ -1808,6 +2332,7 @@ begin
   if AcceptChar(Key, LNorm) then
   begin
     FSlots[FActiveIndex] := LNorm;
+    TriggerSlotPop(FActiveIndex);
     if FActiveIndex < FLength - 1 then
       Inc(FActiveIndex);
     ResetCaretBlink;
@@ -1821,6 +2346,7 @@ procedure TFluiInputOTP.DoEnter;
 begin
   inherited DoEnter;
   UpdateCaretTimer;
+  UpdateMotionTimer;
   Invalidate;
 end;
 
@@ -1828,6 +2354,7 @@ procedure TFluiInputOTP.DoExit;
 begin
   inherited DoExit;
   UpdateCaretTimer;
+  UpdateMotionTimer;
   Invalidate;
 end;
 
@@ -1835,6 +2362,7 @@ procedure TFluiInputOTP.CMEnabledChanged(var Message: TMessage);
 begin
   inherited;
   UpdateCaretTimer;
+  UpdateMotionTimer;
   Invalidate;
 end;
 
@@ -1865,6 +2393,23 @@ end;
 procedure TFluiInputOTP.WMEraseBkgnd(var Message: TWMEraseBkgnd);
 begin
   Message.Result := 1;
+end;
+
+procedure TFluiInputOTP.WMFluiMotionConfig(var Message: TMessage);
+begin
+  if Assigned(FMotion) then
+  begin
+    FMotion.FEnabled := (Message.WParam <> 0);
+    if (Message.LParam and $400) <> 0 then
+      FMotion.FBorderBeamOnFocus := (Message.LParam and $100) <> 0;
+    if not FMotion.FEnabled then
+    begin
+      FSuccessPulseActive := False;
+      FSuccessPulseAlpha := 0.0;
+    end;
+    UpdateMotionTimer;
+    Invalidate;
+  end;
 end;
 
 procedure Register;
